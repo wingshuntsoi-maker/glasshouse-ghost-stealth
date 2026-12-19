@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glasshouse Ghost — a tiny stealth heist</title>
+<style>
+  html,body{margin:0;padding:0;background:#07131a;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;color:#e8f3ee}
+  #wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px}
+  canvas{background:#0b2027;box-shadow:0 18px 60px rgba(0,0,0,.65),0 0 0 1px #1d4350;
+    max-width:98vw;max-height:94vh;cursor:crosshair}
+  #hint{font-size:13px;letter-spacing:.04em;color:#9fc4b8;text-align:center;padding:0 10px}
+  #hint b{color:#f2d492;font-weight:normal}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="800"></canvas>
+  <div id="hint"><b>WASD / arrows</b> move &nbsp;·&nbsp; <b>Shift</b> run (loud) &nbsp;·&nbsp;
+    <b>C / Ctrl</b> sneak (silent) &nbsp;·&nbsp; <b>Click</b> throw a pebble &nbsp;·&nbsp;
+    <b>P</b> pause &nbsp;·&nbsp; <b>R</b> restart &nbsp;·&nbsp; <b>M</b> mute</div>
+</div>
+<script>
+'use strict';
+/* Glasshouse Ghost — steal the Star Orchid from a moonlit observatory
+   greenhouse and slip out unseen. One file, no assets, no network.
+   The simulation and the drawing code are kept apart: step(state, input, dt)
+   advances the world, draw(ctx, state) only paints it. That split lets the
+   same code run headlessly in tests and screenshot renders. */
+
+const W = 1280, H = 800, HUD = 80, TILE = 40, COLS = 32, ROWS = 18;
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const angDiff = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+const tileCenter = (tx, ty) => ({ x: tx * TILE + TILE / 2, y: HUD + ty * TILE + TILE / 2 });
+
+/* Level maps. # glasshouse wall, C crate (solid cover), T fern bed (solid,
+   blocks sight), P player start, O Star Orchid, E exit door, . floor. */
+const LEVELS = [
+  {
+    name: 'I · The Fern Hall', item: 'Star Orchid cutting',
+    map: [
+      '################################',
+      '#P......#..........C...........#',
+      '#.......#....TT....C....##.....#',
+      '#..CC...#....TT.........##..O..#',
+      '#..CC.....................##...#',
+      '#.......####....C..............#',
+      '#..............C.....####......#',
+      '#....TT................#.......#',
+      '#....TT....####........#...C...#',
+      '#..........#...........#...C...#',
+      '#..C.......#....TT.....####....#',
+      '#..C............TT.............#',
+      '#......####..........C...##....#',
+      '#.........................##...#',
+      '#....C......TT......C..........#',
+      '#....C......TT......C...####...#',
+      '#...........................E..#',
+      '################################'
+    ],
+    guards: [
+      { path: [[10, 1], [18, 1], [18, 4], [10, 4]] },
+      { path: [[29, 5], [29, 12]] },
+      { path: [[2, 13], [24, 13]] }
+    ],
+    cameras: []
+  },
+  {
+    name: 'II · The Telescope Wing', item: 'Comet seed vial',
+    map: [
+      '################################',
+      '#......#...........#.......O...#',
+      '#.P....#....TT.....#....##.....#',
+      '#......#....TT.....#....##..C..#',
+      '#..CC.......C..........C.......#',
+      '#..CC..####......####.....####.#',
+      '#..............................#',
+      '#....TT....#..........#....TT..#',
+      '#....TT....#...####...#....TT..#',
+      '#..........#...#......#........#',
+      '#..####........#..C...####..C..#',
+      '#..............#..C............#',
+      '#....C....####......####...##..#',
+      '#....C.....................##..#',
+      '#......TT......C......TT.......#',
+      '#......TT......C......TT...E...#',
+      '#..............................#',
+      '################################'
+    ],
+    guards: [
+      { path: [[2, 6], [28, 6]] },
+      { path: [[30, 7], [30, 13]] },
+      { path: [[2, 16], [20, 16]] },
+      { path: [[13, 9], [13, 13]] }
+    ],
+    cameras: [
+      { at: [16, 1], base: Math.PI / 2, sweep: 0.85, speed: 0.55 },
+      { at: [30, 9], base: Math.PI, sweep: 0.7, speed: 0.7 }
+    ]
+  },
+  {
+    name: 'III · The Moon Dome', item: 'The Star Orchid itself',
+    map: [
+      '################################',
+      '#..........#........#......O...#',
+      '#..TT......#...TT...#...####...#',
+      '#..TT......#...TT...#..........#',
+      '#.....CC.......C......C....C...#',
+      '#.....CC..####....####....C....#',
+      '#..............................#',
+      '#..####....TT......TT....####..#',
+      '#..........TT..##..TT..........#',
+      '#....C.........##........C.....#',
+      '#....C....####....####...C..E..#',
+      '#..............................#',
+      '#..TT.....#..........#....TT...#',
+      '#..TT.....#....CC....#....TT...#',
+      '#..........#....CC....#........#',
+      '#.P.......#..........#.........#',
+      '#..............................#',
+      '################################'
+    ],
+    guards: [
+      { path: [[2, 6], [28, 6]] },
+      { path: [[30, 7], [30, 12]] },
+      { path: [[2, 11], [28, 11]] },
+      { path: [[12, 12], [12, 15]] },
+      { path: [[12, 1], [19, 1]] }
+    ],
+    cameras: [
+      { at: [14, 8], base: 0, sweep: 1.15, speed: 0.5 },
+      { at: [1, 9], base: 0, sweep: 0.8, speed: 0.65 },
+      { at: [30, 16], base: -Math.PI / 2, sweep: 0.8, speed: 0.6 }
+    ]
+  }
+];
+
+const SOLID = new Set(['#', 'C', 'T']);
+function cellAt(level, tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return '#';
+  return level.map[ty][tx];
+}
+function isSolid(level, tx, ty) { return SOLID.has(cellAt(level, tx, ty)); }
+function pointSolid(level, x, y) {
+  return isSolid(level, Math.floor(x / TILE), Math.floor((y - HUD) / TILE));
+}
+/* Line of sight: sample along the segment; any wall, crate or fern bed
+   between the two points blocks the view. Endpoints themselves are exempt
+   so a guard standing beside cover can still look along it. */
+function lineOfSight(level, a, b) {
+  const d = dist(a, b), steps = Math.max(1, Math.ceil(d / 6));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (pointSolid(level, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) return false;
+  }
+  return true;
+}
+/* Can an observer at `eye` facing `angle` see `target`? */
+function canSee(level, eye, angle, target, range, fov) {
+  const d = dist(eye, target);
+  if (d > range) return false;
+  if (d > 26 && Math.abs(angDiff(Math.atan2(target.y - eye.y, target.x - eye.x), angle)) > fov / 2) return false;
+  return lineOfSight(level, eye, target);
+}
+function collides(level, x, y, r) {
+  return pointSolid(level, x - r, y - r) || pointSolid(level, x + r, y - r) ||
+         pointSolid(level, x - r, y + r) || pointSolid(level, x + r, y + r) ||
+         pointSolid(level, x, y - r) || pointSolid(level, x, y + r) ||
+         pointSolid(level, x - r, y) || pointSolid(level, x + r, y);
+}
+function moveActor(level, actor, dx, dy) {
+  const r = actor.r || 13;
+  if (!collides(level, actor.x + dx, actor.y, r)) actor.x += dx;
+  if (!collides(level, actor.x, actor.y + dy, r)) actor.y += dy;
+  actor.x = clamp(actor.x, TILE + r, W - TILE - r);
+  actor.y = clamp(actor.y, HUD + TILE + r, H - TILE - r);
+}
+
+function makeGuard(def, i) {
+  const path = def.path.map(p => tileCenter(p[0], p[1]));
+  return {
+    x: path[0].x, y: path[0].y, r: 14, path, wp: 1 % path.length,
+    angle: Math.atan2(path[1].y - path[0].y, path[1].x - path[0].x),
+    mode: 'patrol', wait: 0, look: 0, target: null, lastSeen: null,
+    speed: 74 + (i % 3) * 7, phase: i * 1.7, alert: 0
+  };
+}
+function makeCamera(def, i) {
+  const c = tileCenter(def.at[0], def.at[1]);
+  return { x: c.x, y: c.y, base: def.base, sweep: def.sweep, speed: def.speed,
+           angle: def.base, phase: i * 2.1, alert: 0 };
+}
+function loadLevel(state, idx) {
+  const level = LEVELS[idx];
+  state.levelIndex = idx; state.level = level;
+  state.guards = level.guards.map(makeGuard);
+  state.cameras = level.cameras.map(makeCamera);
+  state.pebbles = []; state.noises = []; state.sparks = [];
+  state.detection = 0; state.hasItem = false; state.caught = 0;
+  state.levelTime = 0; state.spotted = false; state.message = '';
+  state.messageT = 0; state.pebbleCd = 0;
+  for (let ty = 0; ty < ROWS; ty++) for (let tx = 0; tx < COLS; tx++) {
+    const ch = level.map[ty][tx], c = tileCenter(tx, ty);
+    if (ch === 'P') { state.player.x = c.x; state.player.y = c.y; }
+    if (ch === 'O') state.objective = c;
+    if (ch === 'E') state.exit = c;
+  }
+  state.player.angle = -Math.PI / 2; state.player.moving = false;
+  state.player.mode = 'walk'; state.player.noiseR = 0;
+  return state;
+}
+function newGame() {
+  const state = {
+    screen: 'title', levelIndex: 0, level: LEVELS[0], time: 0, score: 0,
+    player: { x: 60, y: HUD + 60, r: 13, angle: 0, moving: false, mode: 'walk', noiseR: 0 },
+    guards: [], cameras: [], pebbles: [], noises: [], sparks: [],
+    objective: { x: 0, y: 0 }, exit: { x: 0, y: 0 },
+    detection: 0, hasItem: false, caught: 0, levelTime: 0, spotted: false,
+    message: '', messageT: 0, pebbleCd: 0, muted: false, paused: false,
+    throws: 0, ghostBonus: 0
+  };
+  return loadLevel(state, 0);
+}
+function say(state, text) { state.message = text; state.messageT = 3.2; }
+
+const GUARD_RANGE = 225, GUARD_FOV = 1.25, CAM_RANGE = 250, CAM_FOV = 0.95;
+
+function hearNoise(state, x, y, radius) {
+  for (const g of state.guards) {
+    if (g.mode !== 'chase' && Math.hypot(g.x - x, g.y - y) <= radius) {
+      g.mode = 'investigate'; g.target = { x, y }; g.wait = 0;
+    }
+  }
+}
+function throwPebble(state, tx, ty) {
+  if (state.pebbleCd > 0 || state.screen !== 'play') return false;
+  const p = state.player, d = Math.hypot(tx - p.x, ty - p.y);
+  const maxThrow = 330, k = d > maxThrow ? maxThrow / d : 1;
+  const gx = clamp(p.x + (tx - p.x) * k, TILE + 8, W - TILE - 8);
+  const gy = clamp(p.y + (ty - p.y) * k, HUD + TILE + 8, H - TILE - 8);
+  state.pebbles.push({ x: p.x, y: p.y, gx, gy, t: 0, dur: 0.42 });
+  state.pebbleCd = 0.9; state.throws++;
+  return true;
+}
+function turnToward(g, want, dt, rate) {
+  const d = angDiff(want, g.angle);
+  g.angle += clamp(d, -rate * dt, rate * dt);
+  return Math.abs(d) < 0.08;
+}
+function guardStep(state, g, dt) {
+  const level = state.level, p = state.player;
+  const sees = canSee(level, g, g.angle, p, GUARD_RANGE, GUARD_FOV);
+  g.alert = sees ? Math.min(1, g.alert + dt * 2.2) : Math.max(0, g.alert - dt * 0.7);
+  if (sees) { g.lastSeen = { x: p.x, y: p.y }; }
+  if (state.detection >= 100 && g.lastSeen) g.mode = 'chase';
+
+  let dest = null, speed = g.speed;
+  if (g.mode === 'patrol') {
+    dest = g.path[g.wp];
+    if (dist(g, dest) < 10) { g.wp = (g.wp + 1) % g.path.length; g.wait = 0.7; }
+  } else if (g.mode === 'investigate') {
+    dest = g.target; speed = g.speed * 1.45;
+    if (!dest || dist(g, dest) < 14) {
+      g.wait += dt; g.look += dt;
+      g.angle += Math.sin(g.look * 2.4) * dt * 1.9;
+      if (g.wait > 2.2) { g.mode = 'patrol'; g.target = null; g.wait = 0; }
+      dest = null;
+    }
+  } else if (g.mode === 'chase') {
+    dest = sees ? p : g.lastSeen; speed = 196;
+    if (!sees && dest && dist(g, dest) < 18) {
+      g.mode = 'investigate'; g.target = dest; g.wait = 0;
+      state.detection = Math.min(state.detection, 55);
+    }
+  }
+  if (g.wait > 0 && g.mode === 'patrol') { g.wait -= dt; return sees; }
+  if (dest) {
+    const want = Math.atan2(dest.y - g.y, dest.x - g.x);
+    if (turnToward(g, want, dt, g.mode === 'chase' ? 5.2 : 3.4)) {
+      const d = dist(g, dest), step = Math.min(d, speed * dt);
+      const ox = g.x, oy = g.y;
+      moveActor(level, g, Math.cos(g.angle) * step, Math.sin(g.angle) * step);
+      if (Math.hypot(g.x - ox, g.y - oy) < step * 0.25 && g.mode === 'patrol')
+        g.wp = (g.wp + 1) % g.path.length; /* slid into cover: take next leg */
+    }
+  }
+  return sees;
+}
+
+function step(state, input, dt) {
+  input = input || {};
+  if (state.screen !== 'play' || state.paused) return state;
+  state.time += dt; state.levelTime += dt;
+  if (state.messageT > 0) state.messageT -= dt;
+  if (state.pebbleCd > 0) state.pebbleCd -= dt;
+  const p = state.player, level = state.level;
+
+  /* --- player --- */
+  let mx = input.x || 0, my = input.y || 0;
+  const ml = Math.hypot(mx, my);
+  p.moving = ml > 0.01;
+  p.mode = input.sneak ? 'sneak' : (input.run ? 'run' : 'walk');
+  const speed = p.mode === 'sneak' ? 92 : (p.mode === 'run' ? 262 : 172);
+  p.noiseR = !p.moving ? 0 : (p.mode === 'sneak' ? 0 : (p.mode === 'run' ? 168 : 58));
+  if (p.moving) {
+    mx /= ml; my /= ml;
+    p.angle = Math.atan2(my, mx);
+    moveActor(level, p, mx * speed * dt, my * speed * dt);
+    if (p.noiseR > 0) hearNoise(state, p.x, p.y, p.noiseR);
+  }
+  if (input.throwTo) throwPebble(state, input.throwTo.x, input.throwTo.y);
+
+  /* --- pebbles & noise rings --- */
+  for (const pb of state.pebbles) {
+    pb.t += dt;
+    if (pb.t >= pb.dur && !pb.landed) {
+      pb.landed = true; pb.x = pb.gx; pb.y = pb.gy;
+      state.noises.push({ x: pb.gx, y: pb.gy, t: 0 });
+      hearNoise(state, pb.gx, pb.gy, 285);
+      for (let i = 0; i < 7; i++)
+        state.sparks.push({ x: pb.gx, y: pb.gy, vx: Math.cos(i * 2.4) * 42,
+          vy: Math.sin(i * 2.4) * 42 - 24, t: 0 });
+    } else if (!pb.landed) {
+      const k = pb.t / pb.dur;
+      pb.x = p.x + (pb.gx - p.x) * k; pb.y = p.y + (pb.gy - p.y) * k;
+    }
+  }
+  state.pebbles = state.pebbles.filter(pb => pb.t < pb.dur + 1.4);
+  for (const n of state.noises) n.t += dt;
+  state.noises = state.noises.filter(n => n.t < 0.9);
+  for (const s of state.sparks) { s.t += dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 190 * dt; }
+  state.sparks = state.sparks.filter(s => s.t < 0.55);
+
+  /* --- guards, cameras, detection --- */
+  let seen = false, seenRate = 0;
+  for (const g of state.guards) {
+    if (guardStep(state, g, dt)) {
+      seen = true;
+      const closeness = 1 - dist(g, p) / GUARD_RANGE;
+      seenRate = Math.max(seenRate, 26 + closeness * 95 + (p.mode === 'run' ? 18 : 0));
+    }
+    if (dist(g, p) < 27) { state.caught = 1; state.screen = 'caught'; return state; }
+  }
+  for (const cam of state.cameras) {
+    cam.angle = cam.base + Math.sin(state.time * cam.speed + cam.phase) * cam.sweep;
+    const sees = canSee(level, cam, cam.angle, p, CAM_RANGE, CAM_FOV);
+    cam.alert = sees ? Math.min(1, cam.alert + dt * 2.6) : Math.max(0, cam.alert - dt);
+    if (sees) { seen = true; seenRate = Math.max(seenRate, 44); }
+  }
+  if (seen) {
+    state.detection = clamp(state.detection + seenRate * dt, 0, 100);
+    if (state.detection > 35) state.spotted = true;
+  } else {
+    const anyChase = state.guards.some(g => g.mode === 'chase');
+    state.detection = clamp(state.detection - (anyChase ? 4 : 17) * dt, 0, 100);
+  }
+  if (state.detection >= 100)
+    for (const g of state.guards)
+      if (g.lastSeen && dist(g, p) < 430) g.mode = 'chase';
+
+  /* --- objective & exit --- */
+  if (!state.hasItem && dist(p, state.objective) < 30) {
+    state.hasItem = true;
+    say(state, 'Got the ' + level.item + ' — now reach the exit, unseen.');
+  }
+  if (dist(p, state.exit) < 32) {
+    if (!state.hasItem) {
+      if (state.messageT <= 0) say(state, 'Locked. Steal the ' + level.item + ' first.');
+    } else {
+      const ghost = state.spotted ? 0 : 500;
+      const swift = Math.max(0, 420 - Math.floor(state.levelTime) * 3);
+      state.ghostBonus += ghost;
+      state.score += 1000 + ghost + swift;
+      if (state.levelIndex >= LEVELS.length - 1) state.screen = 'win';
+      else { loadLevel(state, state.levelIndex + 1); say(state, LEVELS[state.levelIndex].name); }
+    }
+  }
+  return state;
+}
+
+/* ---------------- drawing ---------------- */
+function poly(ctx, pts, fill, stroke, lw) {
+  ctx.beginPath();
+  pts.forEach((pt, i) => i ? ctx.lineTo(pt.x, pt.y) : ctx.moveTo(pt.x, pt.y));
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.stroke(); }
+}
+function circle(ctx, x, y, r, fill, stroke, lw) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.stroke(); }
+}
+function line(ctx, a, b, stroke, lw) {
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+  ctx.strokeStyle = stroke; ctx.lineWidth = lw || 1; ctx.stroke();
+}
+function text(ctx, str, x, y, size, color, align, font) {
+  ctx.font = (font || '') + size + 'px Georgia, serif';
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+/* Vision cone clipped by cover: march a fan of rays until each hits a
+   solid tile, so cones visibly stop at walls, crates and fern beds. */
+function conePoints(level, eye, angle, range, fov) {
+  const pts = [{ x: eye.x, y: eye.y }], rays = 26;
+  for (let i = 0; i <= rays; i++) {
+    const a = angle - fov / 2 + (fov * i) / rays;
+    let d = range;
+    for (let s = 10; s <= range; s += 7) {
+      if (pointSolid(level, eye.x + Math.cos(a) * s, eye.y + Math.sin(a) * s)) { d = s; break; }
+    }
+    pts.push({ x: eye.x + Math.cos(a) * d, y: eye.y + Math.sin(a) * d });
+  }
+  return pts;
+}
+function drawCone(ctx, level, eye, angle, range, fov, alert) {
+  const pts = conePoints(level, eye, angle, range, fov);
+  const hot = alert > 0.55;
+  poly(ctx, pts, hot ? 'rgba(255,84,60,0.30)' : 'rgba(255,214,110,0.20)');
+  poly(ctx, pts, null, hot ? 'rgba(255,110,80,0.55)' : 'rgba(255,220,140,0.35)', 1.5);
+  const inner = conePoints(level, eye, angle, range * 0.55, fov * 0.8);
+  poly(ctx, inner, hot ? 'rgba(255,90,60,0.16)' : 'rgba(255,226,150,0.13)');
+}
+function drawTile(ctx, state, tx, ty) {
+  const x = tx * TILE, y = HUD + ty * TILE, ch = state.level.map[ty][tx];
+  const checker = (tx + ty) % 2 === 0;
+  ctx.fillStyle = checker ? '#12333a' : '#0f2c34';
+  ctx.fillRect(x, y, TILE, TILE);
+  ctx.strokeStyle = 'rgba(140,210,190,0.07)'; ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, TILE - 1, TILE - 1);
+  /* moonlight pooling through the glass roof */
+  if ((tx * 7 + ty * 13) % 11 === 0) {
+    ctx.fillStyle = 'rgba(190,230,255,0.05)';
+    ctx.fillRect(x + 3, y + 3, TILE - 6, TILE - 6);
+  }
+  if (ch === '#') {
+    ctx.fillStyle = '#1b4250'; ctx.fillRect(x, y, TILE, TILE);
+    ctx.fillStyle = '#26586b'; ctx.fillRect(x, y, TILE, 9);
+    ctx.fillStyle = 'rgba(170,225,255,0.16)'; ctx.fillRect(x + 4, y + 13, TILE - 8, 14);
+    ctx.strokeStyle = '#0a232e'; ctx.lineWidth = 2; ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+    line(ctx, { x: x + TILE / 2, y }, { x: x + TILE / 2, y: y + TILE }, 'rgba(10,35,46,0.7)', 2);
+  } else if (ch === 'C') {
+    ctx.fillStyle = '#6d4a2a'; ctx.fillRect(x + 3, y + 3, TILE - 6, TILE - 6);
+    ctx.fillStyle = '#86603a'; ctx.fillRect(x + 3, y + 3, TILE - 6, 8);
+    ctx.strokeStyle = '#3d2812'; ctx.lineWidth = 2;
+    ctx.strokeRect(x + 3, y + 3, TILE - 6, TILE - 6);
+    line(ctx, { x: x + 3, y: y + 3 }, { x: x + TILE - 3, y: y + TILE - 3 }, 'rgba(61,40,18,0.8)', 2);
+    line(ctx, { x: x + TILE - 3, y: y + 3 }, { x: x + 3, y: y + TILE - 3 }, 'rgba(61,40,18,0.8)', 2);
+  } else if (ch === 'T') {
+    ctx.fillStyle = '#143d2b'; ctx.fillRect(x + 2, y + 2, TILE - 4, TILE - 4);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU + (tx + ty) * 0.7;
+      const cx = x + TILE / 2 + Math.cos(a) * 9, cy = y + TILE / 2 + Math.sin(a) * 8;
+      circle(ctx, cx, cy, 8.5, i % 2 ? '#1f6b45' : '#2a8757');
+      circle(ctx, cx - 2, cy - 2, 3.4, 'rgba(150,240,180,0.5)');
+    }
+    circle(ctx, x + TILE / 2, y + TILE / 2, 5, '#35a068');
+  }
+}
+function drawObjective(ctx, state) {
+  const o = state.objective, t = state.time;
+  if (!state.hasItem) {
+    circle(ctx, o.x, o.y, 30 + Math.sin(t * 3) * 4, 'rgba(255,190,230,0.13)');
+    circle(ctx, o.x, o.y, 19, 'rgba(255,205,240,0.18)');
+    ctx.fillStyle = '#274b3a'; ctx.fillRect(o.x - 13, o.y + 8, 26, 12);
+    ctx.strokeStyle = '#0e2a1e'; ctx.lineWidth = 2; ctx.strokeRect(o.x - 13, o.y + 8, 26, 12);
+    line(ctx, { x: o.x, y: o.y + 9 }, { x: o.x, y: o.y - 6 }, '#3fae72', 3);
+    for (let i = 0; i < 5; i++) {
+      const a = -Math.PI / 2 + (i / 5) * TAU + Math.sin(t * 2) * 0.08;
+      circle(ctx, o.x + Math.cos(a) * 10, o.y - 11 + Math.sin(a) * 10, 7.5, '#f6b8e0');
+    }
+    circle(ctx, o.x, o.y - 11, 5.5, '#ffe9a8');
+    text(ctx, '★', o.x, o.y - 34, 17, '#ffd98a', 'center');
+  }
+  const e = state.exit, open = state.hasItem;
+  ctx.fillStyle = open ? '#1d6b4a' : '#4a3436';
+  ctx.fillRect(e.x - 19, e.y - 20, 38, 40);
+  ctx.strokeStyle = open ? '#7fe6b0' : '#a86a6a'; ctx.lineWidth = 3;
+  ctx.strokeRect(e.x - 19, e.y - 20, 38, 40);
+  line(ctx, { x: e.x, y: e.y - 20 }, { x: e.x, y: e.y + 20 }, 'rgba(0,0,0,0.45)', 2);
+  circle(ctx, e.x + (open ? -7 : 7), e.y, 3.4, '#f2d492');
+  text(ctx, open ? 'EXIT →' : 'EXIT ✕', e.x, e.y - 33, 15,
+       open ? '#9df2c2' : '#e0a3a3', 'center', 'bold ');
+  if (open) circle(ctx, e.x, e.y, 34 + Math.sin(t * 4) * 4, null, 'rgba(127,230,176,0.5)', 2);
+}
+
+function drawGuard(ctx, g, t) {
+  const bob = Math.sin(t * 7 + g.phase) * 1.6;
+  circle(ctx, g.x, g.y + 13, 14, 'rgba(0,0,0,0.35)');
+  const fx = Math.cos(g.angle), fy = Math.sin(g.angle);
+  const sx = -fy, sy = fx;
+  /* navy uniform body, brass buttons, cap, torch in hand */
+  circle(ctx, g.x, g.y + bob * 0.3, 15, '#27436e', '#101f38', 2);
+  circle(ctx, g.x + fx * 4, g.y + fy * 4 + bob * 0.3, 10.5, '#31578c');
+  circle(ctx, g.x + fx * 3, g.y + fy * 3, 7.6, '#e8b98d');
+  poly(ctx, [
+    { x: g.x + fx * 11, y: g.y + fy * 11 },
+    { x: g.x + sx * 8 - fx * 3, y: g.y + sy * 8 - fy * 3 },
+    { x: g.x - sx * 8 - fx * 3, y: g.y - sy * 8 - fy * 3 }
+  ], '#16294a', '#0b1830', 1.5);
+  circle(ctx, g.x + fx * 15 + sx * 9, g.y + fy * 15 + sy * 9, 4.6, '#f2d492', '#8a6a2a', 1.5);
+  circle(ctx, g.x - fx * 2, g.y - fy * 2 + 5, 2, '#f2d492');
+  const mark = g.mode === 'chase' ? '!' : (g.mode === 'investigate' ? '?' :
+               (g.alert > 0.25 ? '?' : ''));
+  if (mark) {
+    circle(ctx, g.x + 17, g.y - 24, 11, g.mode === 'chase' ? '#c93a2e' : '#e8a33d');
+    text(ctx, mark, g.x + 17, g.y - 23, 17, '#ffffff', 'center', 'bold ');
+  }
+}
+function drawCamera(ctx, cam) {
+  circle(ctx, cam.x, cam.y, 15, 'rgba(0,0,0,0.3)');
+  ctx.fillStyle = '#39424e'; ctx.fillRect(cam.x - 11, cam.y - 11, 22, 22);
+  ctx.strokeStyle = '#141a21'; ctx.lineWidth = 2; ctx.strokeRect(cam.x - 11, cam.y - 11, 22, 22);
+  const fx = Math.cos(cam.angle), fy = Math.sin(cam.angle);
+  circle(ctx, cam.x + fx * 8, cam.y + fy * 8, 7, '#1b2530', '#7d8ea3', 2);
+  circle(ctx, cam.x + fx * 11, cam.y + fy * 11, 3.2, cam.alert > 0.3 ? '#ff5040' : '#57c8ff');
+  text(ctx, 'CAM', cam.x, cam.y + 24, 11, '#aebfd2', 'center', 'bold ');
+}
+function drawPlayer(ctx, state) {
+  const p = state.player, t = state.time;
+  if (p.noiseR > 0) {
+    const rr = p.noiseR * (0.75 + 0.25 * Math.sin(t * 6));
+    circle(ctx, p.x, p.y, rr, null, 'rgba(255,180,120,0.28)', 2);
+  }
+  circle(ctx, p.x, p.y + 13, 14, 'rgba(0,0,0,0.4)');
+  const fx = Math.cos(p.angle), fy = Math.sin(p.angle), sx = -fy, sy = fx;
+  const crouch = p.mode === 'sneak' ? 0.82 : 1;
+  /* hooded cloak in deep plum, pale mask, satchel with the prize */
+  poly(ctx, [
+    { x: p.x + fx * 15 * crouch, y: p.y + fy * 15 * crouch },
+    { x: p.x + sx * 14 - fx * 10, y: p.y + sy * 14 - fy * 10 },
+    { x: p.x - fx * 16, y: p.y - fy * 16 },
+    { x: p.x - sx * 14 - fx * 10, y: p.y - sy * 14 - fy * 10 }
+  ], '#4b2a5e', '#24102f', 2);
+  circle(ctx, p.x + fx * 3, p.y + fy * 3, 10 * crouch, '#5e3875');
+  circle(ctx, p.x + fx * 6, p.y + fy * 6, 6.4, '#efe6da');
+  circle(ctx, p.x + fx * 8 + sx * 2.6, p.y + fy * 8 + sy * 2.6, 1.5, '#24102f');
+  circle(ctx, p.x + fx * 8 - sx * 2.6, p.y + fy * 8 - sy * 2.6, 1.5, '#24102f');
+  if (state.hasItem) {
+    circle(ctx, p.x - fx * 13 + sx * 9, p.y - fy * 13 + sy * 9, 6, '#f6b8e0', '#a85e8c', 1.5);
+    text(ctx, '★', p.x - fx * 13 + sx * 9, p.y - fy * 13 + sy * 9, 11, '#7a3a5e', 'center');
+  }
+  text(ctx, p.mode === 'sneak' ? 'sneaking' : (p.mode === 'run' ? 'RUNNING!' : ''),
+       p.x, p.y - 30, 13, p.mode === 'run' ? '#ffb27a' : '#bfe8d8', 'center', 'italic ');
+}
+function drawHUD(ctx, state) {
+  ctx.fillStyle = '#081c24'; ctx.fillRect(0, 0, W, HUD);
+  ctx.fillStyle = '#f2d492'; ctx.fillRect(0, HUD - 3, W, 3);
+  text(ctx, '☾ GLASSHOUSE GHOST', 24, 27, 22, '#f2d492', 'left', 'bold ');
+  text(ctx, state.level.name, 24, 57, 16, '#9fc4b8', 'left', 'italic ');
+  const mins = Math.floor(state.levelTime / 60), secs = Math.floor(state.levelTime % 60);
+  text(ctx, 'Score ' + state.score + '   ·   ' + mins + ':' + String(secs).padStart(2, '0') +
+       '   ·   Pebbles ∞', 600, 27, 18, '#e8f3ee', 'center');
+  text(ctx, state.hasItem ? '★ ' + state.level.item + ' — reach the EXIT'
+                          : 'Steal: ' + state.level.item,
+       600, 57, 16, state.hasItem ? '#9df2c2' : '#f6c8e4', 'center');
+  /* detection eye meter */
+  const bx = 900, bw = 330;
+  text(ctx, '◉ DETECTION', bx, 24, 15, '#e8f3ee', 'left', 'bold ');
+  ctx.fillStyle = '#122e38'; ctx.fillRect(bx, 38, bw, 20);
+  const d = state.detection;
+  ctx.fillStyle = d > 70 ? '#e8483a' : (d > 35 ? '#e8a33d' : '#57c98a');
+  ctx.fillRect(bx + 2, 40, (bw - 4) * d / 100, 16);
+  ctx.strokeStyle = '#3d6a78'; ctx.lineWidth = 2; ctx.strokeRect(bx, 38, bw, 20);
+  text(ctx, Math.round(d) + '%', bx + bw / 2, 49, 14, '#ffffff', 'center', 'bold ');
+  if (state.messageT > 0 && state.message) {
+    ctx.fillStyle = 'rgba(6,24,30,0.82)';
+    ctx.fillRect(W / 2 - 360, HUD + 12, 720, 40);
+    ctx.strokeStyle = 'rgba(242,212,146,0.6)'; ctx.lineWidth = 1.5;
+    ctx.strokeRect(W / 2 - 360, HUD + 12, 720, 40);
+    text(ctx, state.message, W / 2, HUD + 33, 18, '#ffe9b8', 'center');
+  }
+}
+function overlay(ctx, title, lines, accent) {
+  ctx.fillStyle = 'rgba(4,16,22,0.78)'; ctx.fillRect(0, HUD, W, H - HUD);
+  ctx.fillStyle = 'rgba(8,32,42,0.94)';
+  ctx.fillRect(W / 2 - 430, 215, 860, 400);
+  ctx.strokeStyle = accent; ctx.lineWidth = 3;
+  ctx.strokeRect(W / 2 - 430, 215, 860, 400);
+  text(ctx, title, W / 2, 292, 54, accent, 'center', 'bold ');
+  lines.forEach((ln, i) =>
+    text(ctx, ln, W / 2, 362 + i * 37, i === lines.length - 1 ? 20 : 19,
+         i === lines.length - 1 ? '#f2d492' : '#dcefe6', 'center'));
+}
+function draw(ctx, state) {
+  ctx.fillStyle = '#07131a'; ctx.fillRect(0, 0, W, H);
+  for (let ty = 0; ty < ROWS; ty++)
+    for (let tx = 0; tx < COLS; tx++) drawTile(ctx, state, tx, ty);
+  /* glass-roof moonbeams */
+  for (let i = 0; i < 4; i++) {
+    const x = 140 + i * 330;
+    poly(ctx, [{ x, y: HUD }, { x: x + 130, y: HUD },
+               { x: x + 260, y: H }, { x: x + 60, y: H }],
+         'rgba(170,220,255,0.045)');
+  }
+  drawObjective(ctx, state);
+  for (const cam of state.cameras)
+    drawCone(ctx, state.level, cam, cam.angle, CAM_RANGE, CAM_FOV, cam.alert);
+  for (const g of state.guards)
+    drawCone(ctx, state.level, g, g.angle, GUARD_RANGE, GUARD_FOV, g.alert);
+  for (const n of state.noises) {
+    circle(ctx, n.x, n.y, 14 + n.t * 150, null, 'rgba(255,220,150,' + (0.75 - n.t * 0.8) + ')', 3);
+    circle(ctx, n.x, n.y, 6 + n.t * 70, null, 'rgba(255,220,150,' + (0.6 - n.t * 0.65) + ')', 2);
+  }
+  for (const pb of state.pebbles) {
+    const lift = pb.landed ? 0 : Math.sin((pb.t / pb.dur) * Math.PI) * 34;
+    circle(ctx, pb.x, pb.y, 4, 'rgba(0,0,0,0.35)');
+    circle(ctx, pb.x, pb.y - lift, 5, '#cfd8dc', '#607d8b', 1.5);
+  }
+  for (const s of state.sparks) circle(ctx, s.x, s.y, 2.6, '#ffe9a8');
+  for (const cam of state.cameras) drawCamera(ctx, cam);
+  for (const g of state.guards) drawGuard(ctx, g, state.time);
+  drawPlayer(ctx, state);
+  /* vignette: stacked translucent borders, darkest at the corners */
+  for (let i = 0; i < 7; i++) {
+    ctx.strokeStyle = 'rgba(2,10,14,' + (0.16 - i * 0.018) + ')';
+    ctx.lineWidth = 16;
+    ctx.strokeRect(8 + i * 15, HUD + 8 + i * 15, W - 16 - i * 30, H - HUD - 16 - i * 30);
+  }
+  drawHUD(ctx, state);
+  if (state.paused && state.screen === 'play')
+    overlay(ctx, 'Paused', ['The orchid waits. So do the guards.', 'Press P to resume · R to restart the level'], '#9fc4b8');
+  else if (state.screen === 'title')
+    overlay(ctx, '☾ Glasshouse Ghost', [
+      'Midnight at the observatory greenhouse. The Star Orchid blooms once a decade —',
+      'tonight. Steal it from under the guards\u2019 torches and slip out unseen.',
+      'WASD move · Shift run (loud!) · C sneak (silent) · Click throws a pebble',
+      'Stay out of the torch cones. Crates and fern beds break line of sight.',
+      'Press ENTER to begin the heist'], '#f2d492');
+  else if (state.screen === 'caught')
+    overlay(ctx, 'Caught!', [
+      'A torch beam, a shout, a hand on your cloak…',
+      'Score kept: ' + state.score,
+      'Press R to retry this level'], '#ff8a7a');
+  else if (state.screen === 'win')
+    overlay(ctx, '★ The Ghost Vanishes ★', [
+      'Three thefts, one moonlit night, and not a petal out of place.',
+      'Final score: ' + state.score + '   ·   Ghost bonuses: ' + state.ghostBonus +
+        '   ·   Pebbles thrown: ' + state.throws,
+      'Press ENTER to play again'], '#9df2c2');
+}
+
+/* ---------------- generated sound (no audio files) ---------------- */
+let audioCtx = null;
+function beep(state, freq, dur, type, gain, slideTo) {
+  if (state.muted || typeof window === 'undefined' || !window.AudioContext) return;
+  try {
+    audioCtx = audioCtx || new window.AudioContext();
+    const t = audioCtx.currentTime, osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+    osc.type = type || 'sine'; osc.frequency.setValueAtTime(freq, t);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(gain || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g); g.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + dur + 0.02);
+  } catch (e) { /* sound is decoration; never break the game for it */ }
+}
+function sfx(state, kind) {
+  if (kind === 'throw') beep(state, 720, 0.16, 'sine', 0.035, 240);
+  else if (kind === 'pebble') beep(state, 190, 0.09, 'triangle', 0.07, 90);
+  else if (kind === 'item') { beep(state, 880, 0.18, 'sine', 0.06); beep(state, 1318, 0.3, 'sine', 0.05); }
+  else if (kind === 'alarm') beep(state, 1180, 0.22, 'square', 0.028, 880);
+  else if (kind === 'caught') beep(state, 320, 0.55, 'sawtooth', 0.05, 82);
+  else if (kind === 'win') [660, 880, 1108, 1318].forEach((f, i) =>
+    setTimeout(() => beep(state, f, 0.32, 'sine', 0.055), i * 130));
+}
+
+/* ---------------- browser wiring ---------------- */
+function startBrowser() {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let state = newGame();
+  const keys = new Set();
+  let clickAt = null, lastItem = false, lastScreen = state.screen, lastNoise = 0;
+  addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+    keys.add(k);
+    if (k === 'm') state.muted = !state.muted;
+    if ((k === 'p' || k === 'escape') && state.screen === 'play') state.paused = !state.paused;
+    if (k === 'r') {
+      const keep = state.score, lvl = state.screen === 'caught' ? state.levelIndex : state.levelIndex;
+      loadLevel(state, lvl); state.score = keep; state.screen = 'play'; state.paused = false;
+    }
+    if (k === 'enter' && state.screen === 'title') { state.screen = 'play'; say(state, state.level.name); }
+    else if (k === 'enter' && state.screen === 'win') { state = newGame(); state.screen = 'play'; }
+  });
+  addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+  canvas.addEventListener('mousedown', e => {
+    const r = canvas.getBoundingClientRect();
+    clickAt = { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+    if (state.screen === 'title') { state.screen = 'play'; say(state, state.level.name); clickAt = null; }
+  });
+  let prev = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - prev) / 1000); prev = now;
+    const input = {
+      x: (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0),
+      y: (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0),
+      run: keys.has('shift'), sneak: keys.has('c') || keys.has('control'),
+      throwTo: clickAt
+    };
+    if (clickAt) { sfx(state, 'throw'); clickAt = null; }
+    step(state, input, dt);
+    if (state.noises.length > lastNoise) sfx(state, 'pebble');
+    lastNoise = state.noises.length;
+    if (state.hasItem && !lastItem) sfx(state, 'item');
+    lastItem = state.hasItem;
+    if (state.screen !== lastScreen) {
+      if (state.screen === 'caught') sfx(state, 'caught');
+      if (state.screen === 'win') sfx(state, 'win');
+      lastScreen = state.screen;
+    }
+    if (state.detection > 85 && state.screen === 'play' && Math.random() < dt * 2) sfx(state, 'alarm');
+    draw(ctx, state);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+if (typeof document !== 'undefined' && document.getElementById) startBrowser();
+
+/* Headless handle for tests and screenshot rendering. */
+const __GAME__ = { W, H, HUD, TILE, COLS, ROWS, LEVELS, SOLID, cellAt, isSolid,
+  pointSolid, lineOfSight, canSee, collides, moveActor, newGame, loadLevel,
+  step, throwPebble, hearNoise, draw, conePoints, GUARD_RANGE, GUARD_FOV,
+  CAM_RANGE, CAM_FOV };
+if (typeof globalThis !== 'undefined') globalThis.__GAME__ = __GAME__;
+</script>
+</body>
+</html>
